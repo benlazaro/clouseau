@@ -523,6 +523,8 @@ their line. Clicking a chevron or a placeholder toggles the structure; the right
 has Expand All and Collapse All (`Ctrl+Shift+=` / `Ctrl+Shift+-`). What's collapsed is kept,
 by each structure's opening bracket in the formatted message, while the same entry is drawn
 again (a live tail's continuation lines, a note, a theme switch) and cleared for a new entry.
+With several rows selected, the three copy commands take them all in table order, up to
+10,000; a continuation row is left out when its entry is selected too.
 Copying a selection over a placeholder, and Copy Entry, copy what it stands for; Copy Message
 always copies the whole message. Find searches the whole text, collapsed parts included, through
 `DetailFindBar.Folding`: the pane gives it the document's text with each placeholder replaced by

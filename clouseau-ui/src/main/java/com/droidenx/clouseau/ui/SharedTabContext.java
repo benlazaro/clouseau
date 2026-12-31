@@ -173,6 +173,7 @@ final class SharedTabContext {
         });
 
         detailPanel = new DetailPanel(formatters, highlighters, this::currentDetail);
+        detailPanel.setSelection(this::selectedDetails);
         // The table's place above the detail pane: the rows, or a message instead of them
         // (a missing file, a source that couldn't connect), with the detail pane left empty.
         // Over the rows: the bar and fade that show a filter or find still reading the file.
@@ -402,6 +403,9 @@ final class SharedTabContext {
     void copyRaw()     { detailPanel.copyRaw(); }
     void copyEntry()   { detailPanel.copyEntry(); }
 
+    /** What copying the selected rows takes. */
+    String selectionText(DetailPanel.CopyKind kind) { return detailPanel.copyText(kind, selectedDetails()); }
+
     /** F3 / Shift+F3: the next or previous match, or the find bar when nothing is searched yet. */
     void findStep(int direction) {
         if (plainView == null && detailPanel.hasFocusInside()) detailPanel.findStep(direction);
@@ -622,7 +626,32 @@ final class SharedTabContext {
     /** What the detail panel should show for the selected row, or null. */
     private DetailPanel.Content currentDetail() {
         int viewRow = table.getSelectedRow();
-        int modelRow = viewRow >= 0 ? table.convertRowIndexToModel(viewRow) : -1;
+        return viewRow < 0 ? null : detailAt(table.convertRowIndexToModel(viewRow));
+    }
+
+    /**
+     * The selected rows' entries in table order, up to {@link DetailPanel#MAX_COPIED}. A
+     * continuation row whose entry is also selected is left out: it's already part of that entry.
+     */
+    private List<DetailPanel.Content> selectedDetails() {
+        int[] rows = java.util.Arrays.stream(table.getSelectedRows()).map(table::convertRowIndexToModel).toArray();
+        java.util.BitSet covered = new java.util.BitSet();
+        for (int row : java.util.Arrays.stream(rows).boxed()
+                .sorted(java.util.Comparator.comparingInt(model::ordinalAt)).toList()) {
+            int ordinal = model.ordinalAt(row);
+            if (ordinal < 0 || covered.get(ordinal)) continue;
+            covered.set(ordinal + 1, ordinal + 1 + model.getContinuationLines(row).size());
+        }
+        return java.util.Arrays.stream(rows)
+                .filter(row -> model.ordinalAt(row) >= 0 && !covered.get(model.ordinalAt(row)))
+                .limit(DetailPanel.MAX_COPIED)
+                .mapToObj(this::detailAt)
+                .filter(java.util.Objects::nonNull)
+                .toList();
+    }
+
+    /** What the detail pane shows for a row, or null for a row with no entry. */
+    private DetailPanel.Content detailAt(int modelRow) {
         LogEntry entry = modelRow >= 0 ? model.getEntry(modelRow) : null;
         if (entry == null) return null;
         int ordinal = model.ordinalAt(modelRow);

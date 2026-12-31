@@ -162,6 +162,11 @@ the text you've selected, if any), `Ctrl`+`Alt`+`C` the raw line and `Ctrl`+`Shi
 entry. When you've selected text in the panel, its right-click menu
 also offers **Copy** for that text.
 
+To copy several entries at once, select their rows (`Shift`-click for a range, `Ctrl`-click,
+or `Cmd`-click on macOS, to pick rows one by one) and use the same commands. They're copied
+in table order: messages and raw lines one after another, whole entries with a blank line
+between them. One copy takes at most 10,000 entries.
+
 ## Filters
 
 The filter bar narrows the table. All filters combine, and **Clear All Filters** resets

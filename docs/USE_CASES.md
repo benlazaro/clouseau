@@ -185,6 +185,9 @@ counts matches in collapsed parts too, and going to one (`Enter`, `F3`, or a new
 first match) opens the parts around it, and only those. Plugin formats can't collapse yet
 (DESIGN.md D-34).
 
+With several rows selected, **Copy Message**, **Copy Raw Line** and **Copy Entry** copy all of
+them in table order (up to 10,000 entries), to paste into a chat or a ticket.
+
 Step 5 is the detail panel's own find strip, opened with `Ctrl+F` while
 focus is in the panel or with its header's search button (`Ctrl+F` elsewhere opens the
 table's find bar). It searches the entry as shown, so formatted JSON is searched formatted,

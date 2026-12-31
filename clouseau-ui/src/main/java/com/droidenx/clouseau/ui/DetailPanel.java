@@ -13,6 +13,7 @@ import com.droidenx.clouseau.ui.theme.ClouseauFonts;
 import lombok.extern.slf4j.Slf4j;
 
 import javax.swing.*;
+import javax.swing.text.DefaultStyledDocument;
 import javax.swing.text.BadLocationException;
 import javax.swing.text.DefaultHighlighter;
 import javax.swing.text.Highlighter;
@@ -58,6 +59,12 @@ final class DetailPanel extends JPanel {
     /** {@code sourceZone}: the timezone the entry's log is read in, or null if unknown. */
     record Content(LogEntry entry, Color highlight, AnnotationStore.Annotation annotation,
                    List<LogEntry> continuations, long shiftMillis, String where, java.time.ZoneId sourceZone) {}
+
+    /** Which of the three copy commands. */
+    enum CopyKind { MESSAGE, RAW, ENTRY }
+
+    /** The most rows one copy takes: each is formatted on the EDT. */
+    static final int MAX_COPIED = 10_000;
 
     private static final int MIN_FONT = 8, MAX_FONT = 36, DEFAULT_FONT = 12;
 
@@ -217,6 +224,13 @@ final class DetailPanel extends JPanel {
         body.add(blankCard, "blank");
         add(body, BorderLayout.CENTER);
         render(null);
+    }
+
+    /** The selected rows' entries, in table order; the copy commands take them all. */
+    private Supplier<List<Content>> selection = List::of;
+
+    void setSelection(Supplier<List<Content>> selection) {
+        this.selection = selection;
     }
 
     /** Redraws from the owner's current selection. */
@@ -491,6 +505,7 @@ final class DetailPanel extends JPanel {
 
     /** The message as shown: it flashes, and "Message copied" confirms it. */
     void copyMessage() {
+        if (copiedSelection(CopyKind.MESSAGE)) return;
         if (!toClipboard(lastFormattedMessage)) return;
         flash(messageFieldStart, messageFieldEnd);
         showToast(Messages.get("detail.copied.message"));
@@ -498,7 +513,8 @@ final class DetailPanel extends JPanel {
 
     /** The lines exactly as in the file. They aren't on screen to flash, so the note says how many. */
     void copyRaw() {
-        String raw = rawText();
+        if (copiedSelection(CopyKind.RAW)) return;
+        String raw = rawText(shown);
         if (!toClipboard(raw)) return;
         long lines = raw.lines().count();
         showToast(lines > 1 ? java.text.MessageFormat.format(Messages.get("detail.copied.raw.lines"), lines)
@@ -507,6 +523,7 @@ final class DetailPanel extends JPanel {
 
     /** Every field, as shown: the whole entry flashes. */
     void copyEntry() {
+        if (copiedSelection(CopyKind.ENTRY)) return;
         String expanded = expandedText(0, detailArea.getDocument().getLength());
         if (!toClipboard((expanded != null ? expanded : detailArea.getText()).stripTrailing())) return;
         flash(0, detailArea.getDocument().getLength());
@@ -668,12 +685,59 @@ final class DetailPanel extends JPanel {
         return null;
     }
 
-    /** The entry's lines as the file has them: its raw line and any continuation lines. */
-    private String rawText() {
-        if (shown == null) return "";
-        StringBuilder sb = new StringBuilder(shown.entry().rawLine() != null ? shown.entry().rawLine() : "");
-        if (shown.continuations() != null) for (LogEntry c : shown.continuations()) sb.append('\n').append(c.rawLine());
+    /** An entry's lines as the file has them: its raw line and any continuation lines. */
+    private static String rawText(Content content) {
+        if (content == null) return "";
+        StringBuilder sb = new StringBuilder(content.entry().rawLine() != null ? content.entry().rawLine() : "");
+        if (content.continuations() != null) for (LogEntry c : content.continuations()) sb.append('\n').append(c.rawLine());
         return sb.toString();
+    }
+
+    /** The message with its continuation lines, before formatting. */
+    private static String fullMessage(Content content) {
+        String message = content.entry().message() != null ? content.entry().message() : "";
+        if (content.continuations() == null || content.continuations().isEmpty()) return message;
+        StringBuilder sb = new StringBuilder(message);
+        for (LogEntry c : content.continuations()) sb.append('\n').append(c.rawLine());
+        return sb.toString();
+    }
+
+    /** Every field of an entry as the pane would list it, expanded, without showing it. */
+    private String entryText(Content content) {
+        StyledDocument doc = new DefaultStyledDocument();
+        SimpleAttributeSet plain = new SimpleAttributeSet();
+        appendHeaderFields(doc, content, plain, plain, plain, AppPrefs.getDetailFontSize());
+        appendField(doc, plain, plain, Messages.get("table.col.message"), applyFormatters(fullMessage(content)));
+        try {
+            return doc.getText(0, doc.getLength()).stripTrailing();
+        } catch (BadLocationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** What a copy command takes from these entries: lines together, whole entries a blank line apart. */
+    String copyText(CopyKind kind, List<Content> contents) {
+        syncFormats();
+        return contents.stream().map(c -> switch (kind) {
+            case MESSAGE -> applyFormatters(fullMessage(c));
+            case RAW -> rawText(c);
+            case ENTRY -> entryText(c);
+        }).collect(java.util.stream.Collectors.joining(kind == CopyKind.ENTRY ? "\n\n" : "\n"));
+    }
+
+    /** Copies several selected entries and says how many; false with one, which copies as shown. */
+    private boolean copiedSelection(CopyKind kind) {
+        List<Content> contents = selection.get();
+        if (contents.size() < 2) return false;
+        if (!toClipboard(copyText(kind, contents))) return true;
+        String done = switch (kind) {
+            case MESSAGE -> "detail.copied.messages";
+            case RAW -> "detail.copied.raw.entries";
+            case ENTRY -> "detail.copied.entries";
+        };
+        if (contents.size() == MAX_COPIED) done = "detail.copied.capped";
+        showToast(java.text.MessageFormat.format(Messages.get(done), contents.size()));
+        return true;
     }
 
     private static JSeparator verticalSeparator() {
@@ -737,63 +801,10 @@ final class DetailPanel extends JPanel {
         tools.repaint();
     }
 
-    private void render(Content content) {
-        syncFormats();
-        LogEntry entry = content != null ? content.entry() : null;
-        // Drawing the same entry again (a note, a theme, a continuation line that arrived)
-        // keeps where the user had scrolled to and what they had selected.
-        boolean sameEntry = entry != null && shown != null && entry.equals(shown.entry())
-                && java.util.Objects.equals(content.where(), shown.where());
-        Point keepView = sameEntry ? detailScroll.getViewport().getViewPosition() : null;
-        int keepStart = detailArea.getSelectionStart(), keepEnd = detailArea.getSelectionEnd();
-        if (!sameEntry) collapsed.clear();     // a new entry opens with everything expanded
-        for (Object tag : placeholderTags) detailArea.getHighlighter().removeHighlight(tag);
-        placeholderTags.clear();
-        folds = List.of();
-        foldMarks = List.of();
-        placeholders = List.of();
-        hoverMark = null;
-        shown = entry != null ? content : null;
-        updateFontSizeLabel();
-        // "Log entry", then where it is: "· file line 41", "· db.log, line 41" or "· #1042 since connecting".
-        StringBuilder heading = new StringBuilder(Messages.get("detail.title.none"));
-        if (entry != null && content.where() != null) heading.append("  \u00b7  ").append(content.where());
-        title.setText(heading.toString());
-        StyledDocument doc = detailArea.getStyledDocument();
-        try { doc.remove(0, doc.getLength()); } catch (BadLocationException ignored) {}
-
-        int fontSize = AppPrefs.getDetailFontSize();
-
-        SimpleAttributeSet key = new SimpleAttributeSet();
-        StyleConstants.setFontFamily(key, ClouseauFonts.MONO_FAMILY);
-        StyleConstants.setFontSize(key, fontSize);
-        StyleConstants.setBold(key, true);
-        StyleConstants.setForeground(key, ClouseauColors.detailKeyColor());
-        key.addAttribute(WrapAnywhereKit.NO_BREAK, Boolean.TRUE);
-
-        SimpleAttributeSet val = new SimpleAttributeSet();
-        StyleConstants.setFontFamily(val, ClouseauFonts.MONO_FAMILY);
-        StyleConstants.setFontSize(val, fontSize);
-        StyleConstants.setForeground(val, ClouseauColors.foreground());
-        valueIndent = valueIndent(fontSize);
-
-        sourceLinks = List.of();
-        if (entry == null) {
-            lastFormattedMessage = "";
-            messageFieldStart = messageFieldEnd = -1;
-            formatToggles.values().forEach(b -> b.setVisible(false));
-            bodyCards.show(body, blank ? "blank" : "empty");
-            findBar.entryShown(false);     // an open strip waits, hidden, for the next entry
-            findBar.textChanged(true);
-            return;
-        }
-
-        bodyCards.show(body, "entry");
-        findBar.entryShown(true);
-        SimpleAttributeSet levelVal = new SimpleAttributeSet(val);
-        StyleConstants.setForeground(levelVal, ClouseauColors.levelColor(entry.level()));
-        StyleConstants.setBold(levelVal, true);
-
+    /** Every field above the message, as the pane lists them. */
+    private void appendHeaderFields(StyledDocument doc, Content content, SimpleAttributeSet key,
+                                    SimpleAttributeSet val, SimpleAttributeSet levelVal, int fontSize) {
+        LogEntry entry = content.entry();
         String ts     = entry.timestamp() != null ? tsFmt.format(entry.timestamp()) : "";
         String level  = entry.level()     != null ? entry.level().name()  : "";
         String thread = entry.thread()    != null ? entry.thread()        : "";
@@ -854,15 +865,70 @@ final class DetailPanel extends JPanel {
         if (entry.fields() != null) {
             entry.fields().forEach((k, v) -> appendField(doc, key, val, k, v));
         }
+    }
+
+    private void render(Content content) {
+        syncFormats();
+        LogEntry entry = content != null ? content.entry() : null;
+        // Drawing the same entry again (a note, a theme, a continuation line that arrived)
+        // keeps where the user had scrolled to and what they had selected.
+        boolean sameEntry = entry != null && shown != null && entry.equals(shown.entry())
+                && java.util.Objects.equals(content.where(), shown.where());
+        Point keepView = sameEntry ? detailScroll.getViewport().getViewPosition() : null;
+        int keepStart = detailArea.getSelectionStart(), keepEnd = detailArea.getSelectionEnd();
+        if (!sameEntry) collapsed.clear();     // a new entry opens with everything expanded
+        for (Object tag : placeholderTags) detailArea.getHighlighter().removeHighlight(tag);
+        placeholderTags.clear();
+        folds = List.of();
+        foldMarks = List.of();
+        placeholders = List.of();
+        hoverMark = null;
+        shown = entry != null ? content : null;
+        updateFontSizeLabel();
+        // "Log entry", then where it is: "· file line 41", "· db.log, line 41" or "· #1042 since connecting".
+        StringBuilder heading = new StringBuilder(Messages.get("detail.title.none"));
+        if (entry != null && content.where() != null) heading.append("  \u00b7  ").append(content.where());
+        title.setText(heading.toString());
+        StyledDocument doc = detailArea.getStyledDocument();
+        try { doc.remove(0, doc.getLength()); } catch (BadLocationException ignored) {}
+
+        int fontSize = AppPrefs.getDetailFontSize();
+
+        SimpleAttributeSet key = new SimpleAttributeSet();
+        StyleConstants.setFontFamily(key, ClouseauFonts.MONO_FAMILY);
+        StyleConstants.setFontSize(key, fontSize);
+        StyleConstants.setBold(key, true);
+        StyleConstants.setForeground(key, ClouseauColors.detailKeyColor());
+        key.addAttribute(WrapAnywhereKit.NO_BREAK, Boolean.TRUE);
+
+        SimpleAttributeSet val = new SimpleAttributeSet();
+        StyleConstants.setFontFamily(val, ClouseauFonts.MONO_FAMILY);
+        StyleConstants.setFontSize(val, fontSize);
+        StyleConstants.setForeground(val, ClouseauColors.foreground());
+        valueIndent = valueIndent(fontSize);
+
+        sourceLinks = List.of();
+        if (entry == null) {
+            lastFormattedMessage = "";
+            messageFieldStart = messageFieldEnd = -1;
+            formatToggles.values().forEach(b -> b.setVisible(false));
+            bodyCards.show(body, blank ? "blank" : "empty");
+            findBar.entryShown(false);     // an open strip waits, hidden, for the next entry
+            findBar.textChanged(true);
+            return;
+        }
+
+        bodyCards.show(body, "entry");
+        findBar.entryShown(true);
+        SimpleAttributeSet levelVal = new SimpleAttributeSet(val);
+        StyleConstants.setForeground(levelVal, ClouseauColors.levelColor(entry.level()));
+        StyleConstants.setBold(levelVal, true);
+
+        appendHeaderFields(doc, content, key, val, levelVal, fontSize);
 
         // Fold continuation lines (HL7 segments, stack traces, wrapped lines) into the message
         // so they are included in formatting, syntax highlighting, and the copy action.
-        String rawMsg = entry.message() != null ? entry.message() : "";
-        if (content.continuations() != null && !content.continuations().isEmpty()) {
-            StringBuilder sb = new StringBuilder(rawMsg);
-            for (LogEntry c : content.continuations()) sb.append("\n").append(c.rawLine());
-            rawMsg = sb.toString();
-        }
+        String rawMsg = fullMessage(content);
 
         // A format's toggle shows only when this message is in that format, so the header stays
         // quiet on plain text and says at a glance that a line carries JSON.
